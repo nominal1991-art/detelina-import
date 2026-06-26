@@ -1,0 +1,158 @@
+app.py
+import streamlit as st
+import pandas as pd
+import os
+from google import genai
+from google.genai import types
+from rapidfuzz import process, fuzz
+import json
+
+# Конфигурация за мобилен телефон
+st.set_page_config(page_title="Детелина Импорт", layout="centered")
+
+# --- СЕКЦИЯ ЗА СИГУРНОСТ (ПАРОЛА) ---
+# Можете да смените "Ресторант2026" с ваша лична сигурна парола
+ПРАВИЛНА_ПАРОЛА = "Ресторант2026"
+
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+
+if not st.session_state["authenticated"]:
+    st.title("🔒 Заключена система")
+    user_password = st.text_input("Въведете парола за достъп:", type="password")
+    
+    if st.button("Вход"):
+        if user_password == ПРАВИЛНА_ПАРОЛА:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("❌ Грешна парола! Опитайте отново.")
+    st.stop() # Спира изпълнението на кода надолу, докато няма парола
+# -------------------------------------
+
+# Основната програма се отваря само при успешна парола
+st.title("🍽️ Интелигентни Доставки за Ресторант")
+st.write("Снимайте хартиените фактури и ги превърнете в Excel файл за Детелина.")
+
+# Инициализиране на AI клиента
+try:
+    client = genai.Client()
+except Exception:
+    st.warning("⚠️ Моля, добавете вашия Google API Ключ в Secrets настройките на Streamlit.")
+
+# 1. Зареждане на номенклатурата
+st.subheader("1. База данни")
+nomenclature_file = st.file_uploader("Качете вашата номенклатура от Детелина (.xlsx)", type=["xlsx"])
+
+if nomenclature_file:
+    nom_df = pd.read_excel(nomenclature_file)
+    st.success(f"Успешно заредена номенклатура с {len(nom_df)} артикула!")
+    
+    # 2. Снимане и качване на фактури
+    st.subheader("2. Снимане на фактури")
+    invoice_images = st.file_uploader(
+        "Снимайте една или няколко фактури наведнъж", 
+        type=["jpg", "jpeg", "png"], 
+        accept_multiple_files=True
+    )
+    
+    if invoice_images and st.button("🚀 Обработи фактурите"):
+        final_rows = []
+        
+        with st.spinner("AI разпознава фактурите и напасва кодовете по вашата номенклатура..."):
+            for img_file in invoice_images:
+                bytes_data = img_file.read()
+                
+                prompt = """
+                Анализирай тази българска фактура за стоки. 
+                Извлечи следните метаданни за документа:
+                1. 'invoice_number' (номер на фактурата)
+                2. 'invoice_date' (дата на фактурата във формат ДД.ММ.ГГГГ)
+                3. 'vendor_eik' (ЕИК на доставчика - само цифри)
+                
+                Извлечи и таблицата с продуктите като списък 'items'. За всеки продукт извлечи:
+                - 'name' (име на стоката)
+                - 'quantity' (количество)
+                - 'unit' (мерна единица)
+                - 'price' (доставна цена за единица без ДДС)
+                - 'total_no_vat' (обща стойност без ДДС)
+                
+                Върни резултата в чист JSON формат със структура:
+                {
+                   "invoice_number": "...",
+                   "invoice_date": "...",
+                   "vendor_eik": "...",
+                   "items": [ {"name": "...", "quantity": ..., "unit": "...", "price": ..., "total_no_vat": ...} ]
+                }
+                Да няма никакви обяснения извън самия JSON обект.
+                """
+                
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=[
+                        types.Part.from_bytes(data=bytes_data, mime_type=img_file.type),
+                        prompt
+                    ],
+                    config=types.GenerateContentConfig(response_mime_type="application/json")
+                )
+                
+                try:
+                    data = json.loads(response.text)
+                    inv_num = data.get('invoice_number', '')
+                    inv_date = data.get('invoice_date', '')
+                    eik = data.get('vendor_eik', '')
+                    items = data.get('items', [])
+                    
+                    for item in items:
+                        invoice_name = item.get('name', '')
+                        qty = item.get('quantity', 0)
+                        unit = item.get('unit', 'бр.')
+                        price = item.get('price', 0)
+                        total_no_vat = item.get('total_no_vat', 0)
+                        
+                        names_list = nom_df['Име'].astype(str).tolist()
+                        match = process.extractOne(invoice_name, names_list, scorer=fuzz.WRatio)
+                        
+                        if match and match[1] > 65:  
+                            matched_name = match[0]
+                            sys_code = nom_df[nom_df['Име'] == matched_name]['Код'].values[0]
+                        else:
+                            sys_code = "НЕОТКРИТ"
+                        
+                        final_rows.append({
+                            "Код": sys_code,
+                            "Количество": qty,
+                            "Мярка": unit,
+                            "Цена": price,
+                            "Стойност без ДДС": total_no_vat,
+                            "ЕИК на доставчика": eik,
+                            "Номер на фактура": inv_num,
+                            "Дата на фактура": inv_date
+                        })
+                        
+                except Exception as e:
+                    st.error(f"Възникна проблем с файл {img_file.name}: {str(e)}")
+            
+            if final_rows:
+                result_df = pd.DataFrame(final_rows)
+                
+                st.subheader("3. Преглед на резултатите преди запис")
+                st.dataframe(result_df)
+                
+                detelina_df = result_df[[
+                    "Код", "Количество", "Мярка", "Цена", 
+                    "Стойност без ДДС", "ЕИК на доставчика", 
+                    "Номер на фактура", "Дата на фактура"
+                ]]
+                
+                import io
+                buffer = io.BytesIO()
+                with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+                    detelina_df.to_excel(writer, index=False, sheet_name="Доставки")
+                
+                st.download_button(
+                    label="📥 Изтегли готов .xlsx файл за Детелина",
+                    data=buffer.getvalue(),
+                    file_name="gotov_import_detelina.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
